@@ -1,0 +1,157 @@
+---
+- name: Instalar Apache, MariaDB, PHP y extensiones
+  community.general.zypper:
+    name:
+      - apache2
+      - apache2-mod_php8
+      - mariadb
+      - mariadb-client
+      - python3-PyMySQL
+      - php8
+      - php8-cli
+      - php8-mysql
+      - php8-mbstring
+      - php8-curl
+      - php8-zip
+      - php8-gd
+      - php8-intl
+      - php8-soap
+      - php8-ldap
+      - php8-xmlreader
+      - php8-xmlwriter
+      - php8-dom
+      - php8-ctype
+      - php8-fileinfo
+      - php8-iconv
+      - php8-openssl
+      - php8-sodium
+      - php8-opcache
+      - php8-zlib
+      - php8-exif
+      - php8-tokenizer
+      - tar
+      - policycoreutils-python-utils
+      - gzip
+      - curl
+    state: present
+
+- name: Comprobar si el modulo PHP esta activo
+  ansible.builtin.command: /usr/sbin/a2enmod -q php8
+  register: php_mod
+  failed_when: false
+  changed_when: false
+
+- name: Activar modulo PHP en Apache
+  ansible.builtin.command: /usr/sbin/a2enmod php8
+  when: php_mod.rc != 0
+  notify: Reiniciar Apache
+
+- name: Iniciar y habilitar servicios
+  ansible.builtin.service:
+    name: "{{ item }}"
+    state: started
+    enabled: true
+  loop: [apache2, mariadb]
+
+- name: Ajustes PHP para Moodle
+  ansible.builtin.copy:
+    dest: /etc/php8/conf.d/99-moodle.ini
+    content: |
+      max_input_vars = 5000
+    mode: "0644"
+  notify: Reiniciar Apache
+
+- name: Configuracion de Apache para Moodle
+  ansible.builtin.copy:
+    dest: /etc/apache2/conf.d/moodle.conf
+    content: |
+      Alias /moodle {{ moodle_dir }}
+      <Directory {{ moodle_dir }}>
+          Options FollowSymLinks
+          AllowOverride All
+          Require all granted
+      </Directory>
+    mode: "0644"
+  notify: Reiniciar Apache
+
+- name: Crear base de datos de Moodle
+  community.mysql.mysql_db:
+    name: "{{ moodle_db_name }}"
+    encoding: utf8mb4
+    collation: utf8mb4_unicode_ci
+    state: present
+    login_unix_socket: "{{ mysql_socket }}"
+
+- name: Crear usuario de base de datos
+  community.mysql.mysql_user:
+    name: "{{ moodle_db_user }}"
+    password: "{{ moodle_db_pass }}"
+    priv: "{{ moodle_db_name }}.*:ALL"
+    host: localhost
+    state: present
+    login_unix_socket: "{{ mysql_socket }}"
+
+- name: Descargar y descomprimir Moodle
+  ansible.builtin.unarchive:
+    src: "{{ moodle_tgz }}"
+    dest: /srv/www/htdocs/
+    remote_src: true
+    creates: "{{ moodle_dir }}/composer.json"
+
+- name: Crear directorio moodledata
+  ansible.builtin.file:
+    path: "{{ moodle_data }}"
+    state: directory
+    owner: "{{ web_user }}"
+    group: "{{ web_group }}"
+    mode: "0770"
+
+- name: Permisos del codigo de Moodle
+  ansible.builtin.file:
+    path: "{{ moodle_dir }}"
+    state: directory
+    owner: "{{ web_user }}"
+    group: "{{ web_group }}"
+    recurse: true
+
+- name: Contexto SELinux para moodledata
+  ansible.builtin.shell: |
+    semanage fcontext -a -t httpd_sys_rw_content_t "{{ moodle_data }}(/.*)?" || semanage fcontext -m -t httpd_sys_rw_content_t "{{ moodle_data }}(/.*)?"
+    restorecon -R {{ moodle_data }}
+    setsebool -P httpd_execmem on
+  when: ansible_facts.selinux.status | default("disabled") == "enabled"
+  changed_when: false
+
+- name: Instalar Moodle por linea de comandos
+  ansible.builtin.command: >
+    /usr/bin/php {{ moodle_dir }}/admin/cli/install.php
+    --non-interactive --agree-license --lang=es
+    --wwwroot={{ moodle_url }}
+    --dataroot={{ moodle_data }}
+    --dbtype=mariadb --dbhost=localhost
+    --dbname={{ moodle_db_name }}
+    --dbuser={{ moodle_db_user }}
+    --dbpass={{ moodle_db_pass }}
+    --fullname="{{ moodle_fullname }}"
+    --shortname="{{ moodle_shortname }}"
+    --adminuser={{ moodle_admin_user }}
+    --adminpass={{ moodle_admin_pass }}
+    --adminemail={{ moodle_admin_email }}
+  become_user: "{{ web_user }}"
+  args:
+    creates: "{{ moodle_dir }}/config.php"
+  notify: Reiniciar Apache
+
+- name: Cron de Moodle
+  ansible.builtin.cron:
+    name: "moodle cron"
+    user: "{{ web_user }}"
+    minute: "*"
+    job: "/usr/bin/php {{ moodle_dir }}/admin/cli/cron.php > /dev/null"
+
+- name: Abrir HTTP en el firewall si esta activo
+  ansible.builtin.shell: |
+    if systemctl is-active --quiet firewalld; then
+      firewall-cmd --permanent --add-service=http && firewall-cmd --reload
+    fi
+  changed_when: false
